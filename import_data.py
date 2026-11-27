@@ -124,6 +124,10 @@ def update_dashboard(rows, path):
         from dashboard import write_dashboard
         write_dashboard(rows, path)
         log("看板已更新：" + path)
+        # GitHub Pages 实际发布的是 docs/index.html（带 PWA 头），必须同步生成
+        docs_out = os.path.join(base, "docs", "index.html")
+        write_dashboard(rows, docs_out, pwa=True)
+        log("手机版已更新：" + docs_out)
     except Exception as e:
         log("看板生成失败：%s" % e)
 
