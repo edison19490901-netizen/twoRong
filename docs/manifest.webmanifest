@@ -1,0 +1,32 @@
+{
+  "name": "两融每日体检看板",
+  "short_name": "两融看板",
+  "description": "融资融券每日数据体检：余额、杠杆、热度与维持担保比例。",
+  "lang": "zh-CN",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#f9f9f9",
+  "theme_color": "#257de0",
+  "icons": [
+    {
+      "src": "rong-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "rong.png",
+      "sizes": "256x256",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "rong-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}

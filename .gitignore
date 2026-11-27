@@ -1,0 +1,15 @@
+# 大型原始数据缓存（仅本地使用，不入库；由 fetch_history.py 重新生成）
+history_raw/
+
+# 打包副本
+两融数据自动导入工具/
+*.zip
+
+# Python / 编辑器
+__pycache__/
+*.pyc
+
+# 备份与临时文件
+*.bak
+*.tmp
+~$*
