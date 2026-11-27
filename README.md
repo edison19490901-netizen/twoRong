@@ -53,6 +53,24 @@ pip install xlrd pypdf
 
 双击 `两融每日体检看板.html` 即可，无需启动服务器。看板是自包含 HTML，数据已内嵌。
 
+### 手机访问与安装（PWA）
+
+线上地址：<https://edison19490901-netizen.github.io/twoRong/>
+
+`docs/` 是 GitHub Pages 站点目录，`docs/index.html` 由 `dashboard.py` 在每次更新时自动重新生成（带 PWA 头）。
+
+- **Android / Chrome**：打开网址 → 菜单「安装应用」/「添加到主屏幕」。
+- **iPhone / Safari**：打开网址 → 分享 → 「添加到主屏幕」。
+- 安装后从桌面图标启动，全屏运行、可离线打开；数据更新走网络优先，联网打开即为最新。
+- 图标源文件为 `rong.png`，另生成 192/512 与苹果 180 尺寸。
+
+日常更新并发布到手机：
+
+```text
+双击 更新数据看板.bat   → 生成最新看板并同步 docs/index.html
+双击 发布到GitHub.bat   → 提交并推送到 GitHub，Pages 自动更新
+```
+
 ### 手动/离线导入
 
 已把 xlsx 放进 `download/` 时，也可以直接双击同一个 bat；或者在命令行：
