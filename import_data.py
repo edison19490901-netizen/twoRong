@@ -21,8 +21,8 @@ from openpyxl.utils.datetime import from_excel
 
 warnings.filterwarnings("ignore", message="Workbook contains no default style.*")
 
-DEFAULT_TEMPLATE = r"D:\两融体检\两融每日体检模板.xlsx"
-DEFAULT_DIR = r"D:\两融体检\下载"
+DEFAULT_TEMPLATE = r"D:\Claudeee\twoRong\template.xlsx"
+DEFAULT_DIR = r"D:\Claudeee\twoRong\download"
 SHEET = "原始数据"
 DATA_FIRST_ROW, DATA_LAST_ROW = 3, 4000  # 「每日体检」公式取数区 A3:A4000
 VALUE_COL = 3                            # 下载文件里数值所在列：C 列
