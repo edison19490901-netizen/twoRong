@@ -1,5 +1,5 @@
 {
-  "generated": "2026-12-02 14:46:39",
+  "generated": "2026-12-02 17:33:26",
   "source": "https://www.csdata.cn/cmsmc/cgfb/rzrqsj/rzrqscmrsjtj/",
   "total_pages": 44,
   "total_items": 432,
@@ -3869,10 +3869,8 @@
       "url": "https://www.csdata.cn/cmsmc/articleFileDir/2026-12/01/4eee97ad89f14e17b02156384a06e47e.xlsx",
       "download_name": "2026120208000008574.xlsx",
       "title": "融资融券市场每日数据统计20261201",
-      "status": "downloaded",
-      "saved": "融资融券市场每日数据统计_2026-12-01.xlsx",
-      "note": "",
-      "c2": "2026-12-01"
+      "status": "exists",
+      "saved": "融资融券市场每日数据统计_2026-12-01.xlsx"
     }
   ],
   "duplicates": [

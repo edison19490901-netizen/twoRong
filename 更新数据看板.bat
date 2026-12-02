@@ -42,14 +42,21 @@ if errorlevel 1 (
 )
 
 echo.
-echo [1/2] 抓取中证数据新文件（已有日期自动跳过）...
+echo [1/3] 抓取中证数据新文件（已有日期自动跳过）...
 %PY% "%BASE%fetch_csdata.py"
 if errorlevel 1 (
     echo [!] 抓取有失败项，继续用已下载到的数据更新看板。
 )
 
 echo.
-echo [2/2] 合并数据并生成看板...
+echo [2/3] 更新沪深300 / 上证50 指数缓存...
+%PY% "%BASE%fetch_index.py"
+if errorlevel 1 (
+    echo [!] 指数更新失败，继续使用本地缓存。
+)
+
+echo.
+echo [3/3] 合并数据并生成看板...
 %PY% "%BASE%import_data.py" "%TPL%" "%DIR%" "%DASH%"
 if errorlevel 1 (
     echo.

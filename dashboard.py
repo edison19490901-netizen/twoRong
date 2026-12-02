@@ -3,11 +3,14 @@
 把模板「原始数据」表渲染成自包含的 HTML 看板。
 用法: python dashboard.py [模板路径] [输出 HTML]
 """
+import bisect
+import csv
 import html
 import json
 import math
 import os
 import sys
+from collections import deque
 from datetime import datetime
 
 from openpyxl import load_workbook
@@ -17,6 +20,10 @@ SHEET = "原始数据"
 FIRST_ROW, LAST_ROW = 3, 4000
 N_FIELDS = 18
 DASHBOARD_NAME = "两融每日体检看板.html"
+INDEX_FILE = "指数数据.csv"
+DYN_WINDOW = 750          # 动态阈值窗口：约 3 年交易日
+DYN_MIN = 250             # 至少积累约 1 年才显示动态分位
+DEFAULT_THRESHOLD_MODE = "dynamic"   # fixed / dynamic
 
 WEEKDAY = "一二三四五六日"
 
@@ -93,6 +100,223 @@ def load_rows(path):
     return rows
 
 
+def sanitize_rows(rows, verbose=False):
+    """跳过周末记录与单日两融余额变动超过 100% 的明显脏数据。"""
+    rows = sorted(rows, key=lambda x: x[0])
+    out = []
+    prev_total = None
+    dropped = 0
+    for d, vals in rows:
+        total = vals[2] if len(vals) > 2 else None
+        if d.weekday() >= 5:
+            dropped += 1
+            continue
+        if prev_total not in (None, 0) and total is not None:
+            if abs(total / prev_total - 1.0) > 1.0:
+                dropped += 1
+                continue
+        out.append((d, vals))
+        if total is not None:
+            prev_total = total
+    if dropped and verbose:
+        print("看板已跳过 %d 条异常记录（周末或单日两融余额变动超过 100%%）。" % dropped)
+    return out
+
+
+def load_indices(path):
+    """读取 沪深300 / 上证50 日线缓存，返回 {date: [hs300, sz50]}。"""
+    out = {}
+    if not os.path.exists(path):
+        return out
+    try:
+        with open(path, encoding="utf-8-sig", newline="") as f:
+            for row in csv.DictReader(f):
+                d = parse_date((row.get("date") or "").strip())
+                if d is None:
+                    continue
+
+                def num(key):
+                    v = row.get(key)
+                    if v in (None, ""):
+                        return None
+                    try:
+                        return float(v)
+                    except ValueError:
+                        return None
+
+                out[d] = [num("hs300"), num("sz50")]
+    except Exception:
+        return {}
+    return out
+
+
+# ---------- 动态阈值（滚动分位） ----------
+
+def _pctile(sorted_vals, p):
+    n = len(sorted_vals)
+    if n == 1:
+        return sorted_vals[0]
+    k = (n - 1) * p / 100.0
+    lo = int(math.floor(k))
+    hi = min(lo + 1, n - 1)
+    frac = k - lo
+    return sorted_vals[lo] * (1 - frac) + sorted_vals[hi] * frac
+
+
+def rolling_percentiles(values, window=DYN_WINDOW, min_periods=DYN_MIN):
+    """对每个位置返回窗口内 p20/p50/p80 与当前值分位（0~100）。"""
+    win = []
+    q = deque()
+    out = []
+    for v in values:
+        if v is not None:
+            q.append(v)
+            bisect.insort(win, v)
+            while len(q) > window:
+                old = q.popleft()
+                win.pop(bisect.bisect_left(win, old))
+        if v is None or len(win) < min_periods:
+            out.append(None)
+            continue
+        out.append(dict(
+            p20=_pctile(win, 20),
+            p50=_pctile(win, 50),
+            p80=_pctile(win, 80),
+            pct=bisect.bisect_left(win, v) / float(len(win)) * 100.0,
+        ))
+    return out
+
+
+def dyn_status(metric, pct):
+    """把滚动分位映射成状态：语义与固定阈值保持一致。"""
+    if pct is None:
+        return "neutral", "待观察"
+    key = metric["key"]
+    if key == "fin":
+        if pct >= 80:
+            return "good", "加杠杆"
+        if pct <= 20:
+            return "critical", "仍在撤"
+        return "warning", "横盘"
+    if key == "lev":
+        if pct >= 80:
+            return "critical", "高位"
+        if pct >= 50:
+            return "warning", "中性偏高"
+        if pct >= 20:
+            return "good", "中性"
+        return "good", "低位"
+    if key == "heat":
+        if pct >= 80:
+            return "critical", "亢奋"
+        if pct >= 50:
+            return "warning", "偏热"
+        if pct >= 20:
+            return "good", "中性"
+        return "info", "冰点"
+    if key == "safe":
+        if pct >= 80:
+            return "good", "安全"
+        if pct >= 50:
+            return "good", "正常"
+        if pct >= 20:
+            return "warning", "变薄"
+        return "serious", "危险"
+    return "neutral", "—"
+
+
+def build_dynamic(metric, disp):
+    """构建某个指标的动态阈值序列。
+
+    杠杆水位/交易热度/安全垫用数值本身；融资余额的固定规则看日变化，
+    因此动态阈值也建在日变化上。
+    """
+    if metric["key"] == "fin":
+        base = [None] + [None if (disp[i] is None or disp[i - 1] is None)
+                         else disp[i] - disp[i - 1] for i in range(1, len(disp))]
+        basis = "delta"
+    else:
+        base = disp
+        basis = "level"
+    stats = rolling_percentiles(base)
+    statuses, tones = [], []
+    for st in stats:
+        tone, label = dyn_status(metric, st["pct"] if st else None)
+        tones.append(tone)
+        statuses.append(label)
+    keys = ("p20", "p50", "p80", "pct")
+    dyn = dict(basis=basis, statuses=statuses, tones=tones)
+    for k in keys:
+        dyn[k] = [None if st is None else round(st[k], 4) for st in stats]
+    return dyn
+
+
+def dyn_note(metric, dyn):
+    """KPI 卡片下方的当前动态阈值摘要。"""
+    # 取最后一个有分位的交易日
+    last = None
+    for i in range(len(dyn["pct"]) - 1, -1, -1):
+        if dyn["pct"][i] is not None:
+            last = i
+            break
+    if last is None:
+        return "动态阈值：样本不足（需约 1 年数据）"
+    p20, p50, p80 = dyn["p20"][last], dyn["p50"][last], dyn["p80"][last]
+    pct = dyn["pct"][last]
+    if metric["key"] == "fin":
+        return ("近3年日变化分位 %.0f%% · 动态阈值 %+.1f / %+.1f 亿元"
+                % (pct, p20, p80))
+    return ("近3年分位 %.0f%% · 动态区间 %.2f%%–%.2f%%"
+            % (pct, p20, p80))
+
+
+def _corr(xs, ys):
+    pairs = [(x, y) for x, y in zip(xs, ys)
+             if x is not None and y is not None]
+    n = len(pairs)
+    if n < 30:
+        return None
+    mx = sum(p[0] for p in pairs) / n
+    my = sum(p[1] for p in pairs) / n
+    cov = sum((p[0] - mx) * (p[1] - my) for p in pairs)
+    vx = sum((p[0] - mx) ** 2 for p in pairs)
+    vy = sum((p[1] - my) ** 2 for p in pairs)
+    if vx <= 0 or vy <= 0:
+        return None
+    return cov / math.sqrt(vx * vy)
+
+
+def _lag_change(values, lag, mode):
+    out = [None] * len(values)
+    for i in range(lag, len(values)):
+        a, b = values[i - lag], values[i]
+        if a is None or b is None:
+            continue
+        if mode == "pct":
+            if a == 0:
+                continue
+            out[i] = b / a - 1.0
+        else:
+            out[i] = b - a
+    return out
+
+
+def correlation_table(series, idx_rows, lag=5):
+    """指标 5 日变化与沪深300/上证50 5 日涨跌的相关性。"""
+    hs = [x[0] if x else None for x in idx_rows]
+    sz = [x[1] if x else None for x in idx_rows]
+    hs_ch = _lag_change(hs, lag, "pct")
+    sz_ch = _lag_change(sz, lag, "pct")
+    out = []
+    for s in series:
+        m = s["metric"]
+        mode = "pct" if m["key"] == "fin" else "diff"
+        ch = _lag_change(s["disp"], lag, mode)
+        out.append(dict(key=m["key"], name=m["name"],
+                        hs300=_corr(ch, hs_ch), sz50=_corr(ch, sz_ch)))
+    return out
+
+
 def display_value(metric, raw):
     if raw is None:
         return None
@@ -158,14 +382,7 @@ def status_of(metric, disp, i):
     return "neutral", "—"
 
 
-def conclusion(rows):
-    if len(rows) < 2:
-        return dict(tone="neutral", title="数据不足", text="至少需要 2 个交易日才能判断方向，请继续导入。")
-    latest = len(rows) - 1
-    tones = []
-    for m in METRICS:
-        disp = [display_value(m, r[1][m["col"]]) for r in rows]
-        tones.append(status_of(m, disp, latest)[0])
+def conclusion_from_tones(tones):
     greens = tones.count("good")
     risks = sum(1 for t in tones if t in ("critical", "serious"))
     if greens >= 3:
@@ -175,7 +392,7 @@ def conclusion(rows):
         return dict(tone="critical", title="风险区",
                     text="热度过热或安全垫告急，注意回撤。")
     return dict(tone="warning", title="观察期",
-                text="去杠杆尚未结束或情绪偏冷，等余额止跌 + 交易占比回升再动。")
+                text="信号分化，等待杠杆、热度与安全垫形成共振后再动。")
 
 
 def meter_html(metric, disp, i):
@@ -192,21 +409,21 @@ def meter_html(metric, disp, i):
         zones = [(lo, -30, "critical"), (-30, 30, "warning"), (30, hi, "good")]
         ticks = [0]
         marker = delta
-        caption = "阈值 −30 / 0 / +30 亿"
+        caption = "固定阈值参考 −30 / 0 / +30 亿"
         cur_text = "日变化 %+.2f 亿元" % delta
     elif key == "lev":
         lo, hi = min(2.0, cur - 0.1), max(3.1, cur + 0.1)
         zones = [(lo, 2.5, "good"), (2.5, 2.9, "warning"), (2.9, hi, "critical")]
         ticks = [2.2]
         marker = cur
-        caption = "阈值 2.2 / 2.5 / 2.9%"
+        caption = "固定阈值参考 2.2 / 2.5 / 2.9%"
         cur_text = "%.2f%%" % cur
     elif key == "heat":
         lo, hi = min(4.0, cur - 0.5), max(12.0, cur + 0.5)
         zones = [(lo, 6, "info"), (6, 8, "good"), (8, 10, "warning"), (10, hi, "critical")]
         ticks = []
         marker = cur
-        caption = "阈值 6 / 8 / 10%"
+        caption = "固定阈值参考 6 / 8 / 10%"
         cur_text = "%.2f%%" % cur
     else:
         lo, hi = min(100.0, cur - 10), max(300.0, cur + 10)
@@ -214,7 +431,7 @@ def meter_html(metric, disp, i):
                  (227, 250, "warning"), (250, hi, "good")]
         ticks = []
         marker = cur
-        caption = "阈值 150 / 227 / 250%"
+        caption = "固定阈值参考 150 / 227 / 250%"
         cur_text = "%.2f%%" % cur
 
     seg = "".join(
@@ -364,6 +581,7 @@ CSS = r"""
   --text:#191919;--text-2:#666666;--grid:#e7e7e7;--axis:#c2c2c2;
   --border:rgba(11,11,11,.10);
   --series:#257de0;
+  --idx-hs300:#f47230;--idx-sz50:#00b894;
   --good:#0aac23;--warning:#fbb315;--serious:#f18a59;--critical:#dc3c3d;
   --info:#257de0;
   --success-text:#006c10;--danger-text:#dc3c3d;
@@ -376,6 +594,7 @@ CSS = r"""
     --text:#efefef;--text-2:#9c9c9c;--grid:#303030;--axis:#474747;
     --border:rgba(255,255,255,.10);
     --series:#338ced;
+    --idx-hs300:#e76624;--idx-sz50:#00a888;
     --info:#338ced;
     --success-text:#53c556;--danger-text:#eb6263;
     --shadow:0 1px 2px rgba(0,0,0,.4),0 12px 34px rgba(0,0,0,.45);
@@ -386,7 +605,7 @@ CSS = r"""
   --page:#0b0b0b;--surface:#191919;--surface-2:#222222;
   --text:#efefef;--text-2:#9c9c9c;--grid:#303030;--axis:#474747;
   --border:rgba(255,255,255,.10);
-  --series:#338ced;--info:#338ced;
+  --series:#338ced;--idx-hs300:#e76624;--idx-sz50:#00a888;--info:#338ced;
   --success-text:#53c556;--danger-text:#eb6263;
   --shadow:0 1px 2px rgba(0,0,0,.4),0 12px 34px rgba(0,0,0,.45);
 }
@@ -431,6 +650,34 @@ h1{margin:0;font-size:30px;line-height:1.2;letter-spacing:-.01em;font-weight:700
 .kpi-delta{margin:0;font-size:12.5px;color:var(--text-2);font-variant-numeric:tabular-nums}
 .kpi-delta.up{color:var(--success-text)}
 .kpi-delta.down{color:var(--danger-text)}
+.kpi-dyn{margin:2px 0 0;font-size:10.5px;line-height:1.45;color:var(--text-2);font-variant-numeric:tabular-nums}
+.kpis.dyn-mode .meter-box{opacity:.55}
+.mode-toggle{display:inline-flex;padding:2px;border:1px solid var(--border);border-radius:9px;background:var(--surface-2)}
+.mode-btn{font:inherit;font-size:11.5px;padding:4px 9px;border:0;border-radius:7px;background:transparent;color:var(--text-2);cursor:pointer}
+.mode-btn.active{background:var(--surface);color:var(--text);font-weight:600;box-shadow:0 1px 2px rgba(0,0,0,.08)}
+.compare-card{margin-top:14px;padding:18px 18px 12px;border:1px solid var(--border);border-radius:16px;background:var(--surface)}
+.compare-head{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap}
+.cmp-tabs{display:flex;flex-wrap:wrap;gap:6px}
+.cmp-tab{font:inherit;font-size:12px;padding:5px 10px;border:1px solid var(--border);border-radius:8px;background:var(--surface);color:var(--text);cursor:pointer}
+.cmp-tab:hover{background:var(--surface-2)}
+.cmp-tab.active{border-color:var(--series);background:var(--surface-2);box-shadow:inset 0 0 0 1px var(--series)}
+.legend{display:flex;flex-wrap:wrap;gap:12px;font-size:11.5px;color:var(--text-2);align-items:center}
+.legend span{display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
+.lg{display:inline-block;width:14px;height:2px;border-radius:1px;background:var(--text-2)}
+.lg-ind{background:var(--series)}
+.lg-hs300{background:var(--idx-hs300)}
+.lg-sz50{background:var(--idx-sz50)}
+.compare-plot{position:relative;margin:12px 0 0}
+.compare-plot svg{display:block;width:100%;height:auto;touch-action:pan-y;border-radius:8px}
+.compare-plot svg:focus-visible{outline:2px solid var(--series);outline-offset:3px}
+.idx-line{fill:none;stroke-width:1.6;stroke-linejoin:round;stroke-linecap:round}
+.idx-hs300-line{stroke:var(--idx-hs300)}
+.idx-sz50-line{stroke:var(--idx-sz50)}
+.dyn-band{fill:var(--series);fill-opacity:.07}
+.dyn-edge{fill:none;stroke:var(--series);stroke-width:1;stroke-dasharray:3 4;opacity:.45}
+.dyn-mid{fill:none;stroke:var(--series);stroke-width:1;stroke-dasharray:1 5;opacity:.30}
+.corr-card{margin-top:14px}
+.corr-card .chip{font-size:11px;padding:2px 8px}
 .meter-box{margin-top:2px}
 .meter{position:relative;height:8px}
 .meter-track{display:flex;height:8px;border-radius:4px;overflow:hidden;background:var(--surface-2)}
@@ -533,6 +780,9 @@ tbody tr:hover{background:var(--surface-2)}
   .section-head p{text-align:left}
   .filters{gap:8px}
   .filter-hint{margin-left:0;width:100%}
+  .compare-head{flex-direction:column}
+  .legend{font-size:11px}
+  .cmp-tab{font-size:11.5px;padding:4px 8px}
 }
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}
 @media print{body{background:#fff}.theme-btn{display:none}.card,.kpi,.chart-card{break-inside:avoid}}
@@ -601,11 +851,13 @@ const DASH = __DATA__;
   var dates = DASH.dates || [];
   var metrics = DASH.metrics || [];
   var tableData = DASH.table || {};
+  var indices = DASH.indices || { hs300: [], sz50: [], names: ['沪深300', '上证50'] };
   var N = dates.length;
   if (!N) return;
 
   var W = 600, H = 250, ML = 64, MR = 84, MT = 20, MB = 36;
   var PL = ML, PR = W - MR, PT = MT, PB = H - MB, PW = PR - PL, PH = PB - PT;
+  var CW2 = 720, CH2 = 430, ML2 = 58, MR2 = 68;
   var cards = Array.prototype.slice.call(document.querySelectorAll('.chart-card'));
   var fromEl = document.getElementById('fromDate');
   var toEl = document.getElementById('toDate');
@@ -614,7 +866,18 @@ const DASH = __DATA__;
   var detailsEl = document.getElementById('historyDetails');
   var bodyEl = document.getElementById('historyBody');
   var presetBtns = Array.prototype.slice.call(document.querySelectorAll('.preset'));
+  var modeBtns = Array.prototype.slice.call(document.querySelectorAll('.mode-btn'));
+  var cmpTabs = Array.prototype.slice.call(document.querySelectorAll('.cmp-tab'));
+  var compareSvg = document.querySelector('.compare-svg');
+  var comparePlot = document.querySelector('.compare-plot');
+  var cmpFoot = document.getElementById('cmpFoot');
+  var cmpLegendName = document.getElementById('cmpLegendName');
+  var conclusionBox = document.getElementById('conclusionBox');
+  var conclTitle = document.getElementById('conclTitle');
+  var conclText = document.getElementById('conclText');
   var state = { i0: 0, i1: N - 1 };
+  var thresholdMode = DASH.defaultMode === 'fixed' ? 'fixed' : 'dynamic';
+  var cmpMetric = 1;
   var wheelTimer = null;
 
   fromEl.min = dates[0]; fromEl.max = dates[N - 1];
@@ -691,9 +954,40 @@ const DASH = __DATA__;
   function fmtCell(v, kind) {
     if (v === null || v === undefined) return '—';
     if (kind === 'money') return v.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    if (kind === 'idx') return v.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
     if (kind === 'pct') return v.toFixed(2) + '%';
     if (kind === 'delta') return (v > 0 ? '+' : '') + v.toFixed(2);
     return String(v);
+  }
+
+  function activeStats(m) {
+    return (thresholdMode === 'dynamic' && m.dyn) ? (m.dyn.statuses || []) : (m.statuses || []);
+  }
+  function activeTones(m) {
+    return (thresholdMode === 'dynamic' && m.dyn) ? (m.dyn.tones || []) : (m.tones || []);
+  }
+  function segmentsOf(a, b) {
+    var segs = [], cur = [];
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] === null || a[i] === undefined || b[i] === null || b[i] === undefined) {
+        if (cur.length) { segs.push(cur); cur = []; }
+      } else {
+        cur.push(i);
+      }
+    }
+    if (cur.length) segs.push(cur);
+    return segs;
+  }
+  function bandPath(seg, lo, hi, xpos, ypos) {
+    var d = 'M ' + xpos(seg[0]).toFixed(1) + ',' + ypos(hi[seg[0]]).toFixed(1);
+    for (var k = 1; k < seg.length; k++) d += ' L ' + xpos(seg[k]).toFixed(1) + ',' + ypos(hi[seg[k]]).toFixed(1);
+    for (var k2 = seg.length - 1; k2 >= 0; k2--) d += ' L ' + xpos(seg[k2]).toFixed(1) + ',' + ypos(lo[seg[k2]]).toFixed(1);
+    return d + ' Z';
+  }
+  function polyPath(seg, arr, xpos, ypos) {
+    var d = 'M ' + xpos(seg[0]).toFixed(1) + ',' + ypos(arr[seg[0]]).toFixed(1);
+    for (var k = 1; k < seg.length; k++) d += ' L ' + xpos(seg[k]).toFixed(1) + ',' + ypos(arr[seg[k]]).toFixed(1);
+    return d;
   }
 
   function hideHover(plot) {
@@ -756,7 +1050,12 @@ const DASH = __DATA__;
     }
     var vals = m.values.slice(i0, i1 + 1);
     var ds = dates.slice(i0, i1 + 1);
-    var stats = (m.statuses || []).slice(i0, i1 + 1);
+    var stats = activeStats(m).slice(i0, i1 + 1);
+    var dynOn = thresholdMode === 'dynamic' && !!m.dyn;
+    var dynLevel = dynOn && m.dyn.basis !== 'delta';
+    var d20 = dynLevel ? (m.dyn.p20 || []).slice(i0, i1 + 1) : null;
+    var d50 = dynLevel ? (m.dyn.p50 || []).slice(i0, i1 + 1) : null;
+    var d80 = dynLevel ? (m.dyn.p80 || []).slice(i0, i1 + 1) : null;
     var nonNull = [];
     for (var q = 0; q < vals.length; q++) if (vals[q] !== null && vals[q] !== undefined) nonNull.push(vals[q]);
     if (!nonNull.length) {
@@ -766,7 +1065,14 @@ const DASH = __DATA__;
       return;
     }
     var bounds = nonNull.slice();
-    (m.thresholds || []).forEach(function (t) { bounds.push(t[0]); });
+    if (dynLevel) {
+      for (var q2 = 0; q2 < d20.length; q2++) {
+        if (d20[q2] !== null) bounds.push(d20[q2]);
+        if (d80[q2] !== null) bounds.push(d80[q2]);
+      }
+    } else if (!dynOn) {
+      (m.thresholds || []).forEach(function (t) { bounds.push(t[0]); });
+    }
     var sc = niceScale(Math.min.apply(null, bounds), Math.max.apply(null, bounds));
     var len = vals.length;
     function xpos(j) { return PL + (len === 1 ? PW / 2 : j * PW / (len - 1)); }
@@ -778,12 +1084,21 @@ const DASH = __DATA__;
       out.push('<text class="tick" x="' + (PL - 9) + '" y="' + (yy + 3.5).toFixed(1) + '" text-anchor="end">' + fmtTick(m, t, sc.step) + '</text>');
     });
     out.push('<line class="axis" x1="' + PL + '" x2="' + PR + '" y1="' + PB + '" y2="' + PB + '"/>');
-    (m.thresholds || []).forEach(function (t) {
-      if (t[0] >= sc.lo && t[0] <= sc.hi) {
-        var yy = ypos(t[0]);
-        out.push('<line class="thr" x1="' + PL + '" x2="' + PR + '" y1="' + yy.toFixed(1) + '" y2="' + yy.toFixed(1) + '"/>');
-      }
-    });
+    if (dynLevel) {
+      segmentsOf(d20, d80).forEach(function (seg) {
+        out.push('<path class="dyn-band" d="' + bandPath(seg, d20, d80, xpos, ypos) + '"/>');
+        out.push('<path class="dyn-edge" d="' + polyPath(seg, d20, xpos, ypos) + '"/>');
+        out.push('<path class="dyn-edge" d="' + polyPath(seg, d80, xpos, ypos) + '"/>');
+        if (d50) out.push('<path class="dyn-mid" d="' + polyPath(seg, d50, xpos, ypos) + '"/>');
+      });
+    } else if (!dynOn) {
+      (m.thresholds || []).forEach(function (t) {
+        if (t[0] >= sc.lo && t[0] <= sc.hi) {
+          var yy = ypos(t[0]);
+          out.push('<line class="thr" x1="' + PL + '" x2="' + PR + '" y1="' + yy.toFixed(1) + '" y2="' + yy.toFixed(1) + '"/>');
+        }
+      });
+    }
     var runs = [], cur = [];
     for (var j = 0; j < len; j++) {
       if (vals[j] === null || vals[j] === undefined) {
@@ -850,6 +1165,7 @@ const DASH = __DATA__;
     if (i1 < i0) { bodyEl.innerHTML = ''; return; }
     var fin = tableData.fin || [], two = tableData.two || [], lev = tableData.lev || [];
     var trade = tableData.trade || [], heat = tableData.heat || [], safe = tableData.safe || [];
+    var hs300 = tableData.hs300 || [], sz50 = tableData.sz50 || [];
     var rows = [];
     for (var k = i1; k >= i0; k--) {
       var d = fin[k], prev = k > 0 ? fin[k - 1] : null;
@@ -861,9 +1177,275 @@ const DASH = __DATA__;
         '<td>' + fmtCell(lev[k], 'pct') + '</td>' +
         '<td>' + fmtCell(trade[k], 'money') + '</td>' +
         '<td>' + fmtCell(heat[k], 'pct') + '</td>' +
-        '<td>' + fmtCell(safe[k], 'pct') + '</td></tr>');
+        '<td>' + fmtCell(safe[k], 'pct') + '</td>' +
+        '<td>' + fmtCell(hs300[k], 'idx') + '</td>' +
+        '<td>' + fmtCell(sz50[k], 'idx') + '</td></tr>');
     }
     bodyEl.innerHTML = rows.join('');
+  }
+
+  function fmtIdx(v) {
+    if (v === null || v === undefined) return '—';
+    return v.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  }
+
+  function renderCompare() {
+    if (!compareSvg || !comparePlot) return;
+    var m = metrics[cmpMetric];
+    if (!m) return;
+    var i0 = state.i0, i1 = state.i1;
+    var tip = comparePlot.querySelector('.tooltip');
+    if (i1 < i0) {
+      compareSvg.innerHTML = '<text class="tick" x="' + (CW2 / 2) + '" y="' + (CH2 / 2) + '" text-anchor="middle">当前区间无交易日</text>';
+      comparePlot._state = null;
+      return;
+    }
+    var vals = m.values.slice(i0, i1 + 1);
+    var ds = dates.slice(i0, i1 + 1);
+    var stats = activeStats(m).slice(i0, i1 + 1);
+    var hs = (indices.hs300 || []).slice(i0, i1 + 1);
+    var sz = (indices.sz50 || []).slice(i0, i1 + 1);
+    var len = vals.length;
+    if (!len) return;
+
+    var vv = [], iv = [];
+    for (var q = 0; q < len; q++) {
+      if (vals[q] !== null && vals[q] !== undefined) vv.push(vals[q]);
+      if (hs[q] !== null && hs[q] !== undefined) iv.push(hs[q]);
+      if (sz[q] !== null && sz[q] !== undefined) iv.push(sz[q]);
+    }
+    if (!vv.length && !iv.length) {
+      compareSvg.innerHTML = '<text class="tick" x="' + (CW2 / 2) + '" y="' + (CH2 / 2) + '" text-anchor="middle">当前区间无对比数据</text>';
+      comparePlot._state = null;
+      return;
+    }
+
+    var T0 = 28, TPH = 180, TB = T0 + TPH;
+    var B0 = 246, BPH = 128, BB = B0 + BPH;
+    var PL2 = ML2, PR2 = CW2 - MR2, PW2 = PR2 - PL2;
+    var sc1 = niceScale(vv.length ? Math.min.apply(null, vv) : 0,
+                        vv.length ? Math.max.apply(null, vv) : 1, 4);
+    var sc2 = niceScale(iv.length ? Math.min.apply(null, iv) : 0,
+                        iv.length ? Math.max.apply(null, iv) : 1, 6);
+    function xp(j) { return PL2 + (len === 1 ? PW2 / 2 : j * PW2 / (len - 1)); }
+    function y1(v) { return T0 + (sc1.hi - v) / (sc1.hi - sc1.lo) * TPH; }
+    function y2(v) { return B0 + (sc2.hi - v) / (sc2.hi - sc2.lo) * BPH; }
+    function cmpTick(v, step) {
+      if (m.kind === 'money') return Math.round(v).toLocaleString('zh-CN');
+      var dec = step >= 1 ? 0 : (step >= 0.1 ? 1 : 2);
+      return v.toFixed(dec) + '%';
+    }
+    function idxTick(v, step) {
+      return Math.round(v).toLocaleString('zh-CN');
+    }
+    function areaPath(run) {
+      var d = 'M ' + xp(run[0]).toFixed(1) + ',' + TB + ' L ' + xp(run[0]).toFixed(1) + ',' + y1(vals[run[0]]).toFixed(1);
+      for (var k = 1; k < run.length; k++) d += ' L ' + xp(run[k]).toFixed(1) + ',' + y1(vals[run[k]]).toFixed(1);
+      return d + ' L ' + xp(run[run.length - 1]).toFixed(1) + ',' + TB + ' Z';
+    }
+
+    var out = [];
+    // 上面板：指标
+    sc1.ticks.forEach(function (t) {
+      var yy = y1(t);
+      out.push('<line class="grid" x1="' + PL2 + '" x2="' + PR2 + '" y1="' + yy.toFixed(1) + '" y2="' + yy.toFixed(1) + '"/>');
+      out.push('<text class="tick" x="' + (PL2 - 8) + '" y="' + (yy + 3.5).toFixed(1) + '" text-anchor="end">' + cmpTick(t, sc1.step) + '</text>');
+    });
+    out.push('<text class="tick" x="' + PL2 + '" y="' + (T0 - 4) + '">' + m.name +
+             (m.kind === 'money' ? '（亿元）' : (m.kind === 'pct' ? '（%）' : '')) + '</text>');
+    out.push('<line class="axis" x1="' + PL2 + '" x2="' + PR2 + '" y1="' + TB + '" y2="' + TB + '"/>');
+
+    // 下面板：指数
+    sc2.ticks.forEach(function (t) {
+      var yy = y2(t);
+      out.push('<line class="grid" x1="' + PL2 + '" x2="' + PR2 + '" y1="' + yy.toFixed(1) + '" y2="' + yy.toFixed(1) + '"/>');
+      out.push('<text class="tick" x="' + (PL2 - 8) + '" y="' + (yy + 3.5).toFixed(1) + '" text-anchor="end">' + idxTick(t, sc2.step) + '</text>');
+    });
+    out.push('<text class="tick" x="' + PL2 + '" y="' + (B0 - 6) + '">指数点位</text>');
+    out.push('<line class="axis" x1="' + PL2 + '" x2="' + PR2 + '" y1="' + BB + '" y2="' + BB + '"/>');
+
+    // 指标面积 + 线
+    segmentsOf(vals, vals).forEach(function (run) {
+      if (run.length < 2) return;
+      out.push('<path class="series-area" d="' + areaPath(run) + '"/>');
+      out.push('<path class="series-line" d="' + polyPath(run, vals, xp, y1) + '"/>');
+    });
+    // 指数线
+    segmentsOf(hs, hs).forEach(function (run) {
+      if (run.length >= 2) out.push('<path class="idx-line idx-hs300-line" d="' + polyPath(run, hs, xp, y2) + '"/>');
+    });
+    segmentsOf(sz, sz).forEach(function (run) {
+      if (run.length >= 2) out.push('<path class="idx-line idx-sz50-line" d="' + polyPath(run, sz, xp, y2) + '"/>');
+    });
+
+    // 端点直接标注
+    var lastV = -1, lastH = -1, lastS = -1;
+    for (var j = len - 1; j >= 0; j--) {
+      if (lastV < 0 && vals[j] !== null && vals[j] !== undefined) lastV = j;
+      if (lastH < 0 && hs[j] !== null && hs[j] !== undefined) lastH = j;
+      if (lastS < 0 && sz[j] !== null && sz[j] !== undefined) lastS = j;
+    }
+    if (lastV >= 0) {
+      out.push('<text class="end-label" x="' + (PR2 + 6) + '" y="' + (y1(vals[lastV]) + 4).toFixed(1) + '">' + fmtVal(m, vals[lastV], false) + '</text>');
+    }
+    if (lastH >= 0) {
+      out.push('<text class="end-label" x="' + (PR2 + 6) + '" y="' + (y2(hs[lastH]) + 4).toFixed(1) + '">沪深300</text>');
+    }
+    if (lastS >= 0) {
+      out.push('<text class="end-label" x="' + (PR2 + 6) + '" y="' + (y2(sz[lastS]) + 14).toFixed(1) + '">上证50</text>');
+    }
+
+    // x 轴标签
+    var span = spanDays(i0, i1);
+    var idxs = [];
+    if (len <= 6) { for (var z = 0; z < len; z++) idxs.push(z); }
+    else { for (var z2 = 0; z2 < 6; z2++) idxs.push(Math.round(z2 * (len - 1) / 5)); }
+    idxs = idxs.filter(function (v, ix, a) { return a.indexOf(v) === ix; });
+    idxs.forEach(function (j3) {
+      out.push('<text class="tick" x="' + xp(j3).toFixed(1) + '" y="' + (CH2 - 10) + '" text-anchor="middle">' + dateLabel(ds[j3], span) + '</text>');
+    });
+
+    out.push('<line class="crosshair" x1="' + PL2 + '" x2="' + PL2 + '" y1="' + T0 + '" y2="' + BB + '"/>');
+    out.push('<circle class="hover-dot" cx="' + PL2 + '" cy="' + T0 + '" r="5"/>');
+    out.push('<circle class="hover-dot" cx="' + PL2 + '" cy="' + T0 + '" r="5"/>');
+    out.push('<circle class="hover-dot" cx="' + PL2 + '" cy="' + T0 + '" r="5"/>');
+    compareSvg.innerHTML = out.join('');
+    compareSvg.setAttribute('aria-label', m.name + '与沪深300、上证50，' + ds[0] + ' 至 ' + ds[ds.length - 1] + ' 对比');
+
+    var px = [], py1 = [], py2 = [], py3 = [];
+    for (var jj = 0; jj < len; jj++) {
+      px.push(xp(jj));
+      py1.push(vals[jj] === null || vals[jj] === undefined ? null : y1(vals[jj]));
+      py2.push(hs[jj] === null || hs[jj] === undefined ? null : y2(hs[jj]));
+      py3.push(sz[jj] === null || sz[jj] === undefined ? null : y2(sz[jj]));
+    }
+    var dots = compareSvg.querySelectorAll('.hover-dot');
+    comparePlot._state = {
+      m: m, vals: vals, stats: stats, hs: hs, sz: sz, ds: ds, px: px,
+      py1: py1, py2: py2, py3: py3, svg: compareSvg, tip: tip,
+      midY: T0 + TPH / 2,
+      cross: compareSvg.querySelector('.crosshair'),
+      dots: dots, active: -1
+    };
+    if (cmpFoot) {
+      cmpFoot.textContent = '上：' + m.name + '；下：沪深300 / 上证50 收盘点位。两段各自使用左轴，区间与上方筛选同步。';
+    }
+  }
+
+  function hideCompare(plot) {
+    var st = plot._state;
+    if (!st) return;
+    if (st.tip) { st.tip.classList.remove('on'); st.tip.style.left = '0px'; st.tip.style.top = '0px'; }
+    if (st.cross) st.cross.style.opacity = '0';
+    for (var i = 0; i < st.dots.length; i++) st.dots[i].style.opacity = '0';
+    st.active = -1;
+  }
+
+  function showCompare(plot, j) {
+    var st = plot._state;
+    if (!st || j < 0 || j >= st.vals.length) return;
+    st.active = j;
+    var x = st.px[j];
+    st.cross.setAttribute('x1', x); st.cross.setAttribute('x2', x);
+    st.cross.style.opacity = '1';
+    var ys = [st.py1[j], st.py2[j], st.py3[j]];
+    for (var i = 0; i < st.dots.length; i++) {
+      var d = st.dots[i];
+      if (ys[i] === null) { d.style.opacity = '0'; }
+      else { d.setAttribute('cx', x); d.setAttribute('cy', ys[i]); d.style.opacity = '1'; }
+    }
+    var tip = st.tip;
+    while (tip.firstChild) tip.removeChild(tip.firstChild);
+    function add(cls, text) {
+      var el = document.createElement('div');
+      el.className = cls; el.textContent = text; tip.appendChild(el);
+    }
+    add('tt-date', st.ds[j]);
+    add('tt-value', st.m.name + ' ' + fmtVal(st.m, st.vals[j], true));
+    if (st.stats[j] && st.stats[j] !== '—') add('tt-status', st.stats[j]);
+    add('tt-status', '沪深300 ' + fmtIdx(st.hs[j]) + ' · 上证50 ' + fmtIdx(st.sz[j]));
+    var srect = st.svg.getBoundingClientRect();
+    var prect = plot.getBoundingClientRect();
+    var left = (srect.left - prect.left) + (x / CW2) * srect.width;
+    var top = (srect.top - prect.top) + ((ys[0] === null ? st.midY : ys[0]) / CH2) * srect.height;
+    tip.style.left = left + 'px';
+    tip.style.top = top + 'px';
+    tip.classList.add('on');
+    var half = tip.offsetWidth / 2 + 4;
+    tip.style.left = Math.max(half, Math.min(prect.width - half, left)) + 'px';
+  }
+
+  function updateKPIs() {
+    var kpis = document.querySelector('.kpis');
+    if (kpis) kpis.classList.toggle('dyn-mode', thresholdMode === 'dynamic');
+    metrics.forEach(function (m, i) {
+      var chip = document.getElementById('kpiChip-' + i);
+      if (!chip) return;
+      var tone, label;
+      if (thresholdMode === 'dynamic' && m.dyn) {
+        tone = m.dyn.tones[N - 1];
+        label = m.dyn.statuses[N - 1];
+      } else {
+        tone = m.tones[N - 1];
+        label = m.statuses[N - 1];
+      }
+      chip.className = 'chip tone-' + (tone || 'neutral');
+      chip.innerHTML = '<i class="dot"></i>' + (label || '—');
+    });
+  }
+
+  function updateConclusion() {
+    if (!conclusionBox || !conclTitle || !conclText) return;
+    var tones = metrics.map(function (m) {
+      if (thresholdMode === 'dynamic' && m.dyn) return m.dyn.tones[N - 1];
+      return m.tones[N - 1];
+    });
+    var greens = 0, risks = 0;
+    tones.forEach(function (t) {
+      if (t === 'good') greens++;
+      if (t === 'critical' || t === 'serious') risks++;
+    });
+    var tone, title, text;
+    if (greens >= 3) {
+      tone = 'good'; title = '杠杆端整体回暖';
+      text = '余额止跌 + 水位合理 + 安全垫厚，可逐步乐观。';
+    } else if (risks >= 2) {
+      tone = 'critical'; title = '风险区';
+      text = '热度过热或安全垫告急，注意回撤。';
+    } else {
+      tone = 'warning'; title = '观察期';
+      text = '信号分化，等待杠杆、热度与安全垫形成共振后再动。';
+    }
+    conclusionBox.className = 'conclusion tone-' + tone;
+    conclTitle.textContent = title;
+    conclText.textContent = text;
+  }
+
+  function updateChartFoots() {
+    metrics.forEach(function (m, i) {
+      var el = document.getElementById('chartFoot-' + i);
+      if (!el) return;
+      if (thresholdMode === 'dynamic' && m.dyn) {
+        if (m.dyn.basis === 'delta') {
+          el.textContent = '动态阈值作用于日变化：' + m.dynNote + '（近3年滚动 20/80 分位）。';
+        } else {
+          el.textContent = '动态阈值：近3年滚动 20/80 分位带（虚线），中线为中位数 · ' + m.dynNote;
+        }
+      } else {
+        el.innerHTML = '<span class="thr-note">虚线为阈值 · </span>' + m.rule;
+      }
+    });
+  }
+
+  function setThresholdMode(mode) {
+    thresholdMode = mode === 'fixed' ? 'fixed' : 'dynamic';
+    modeBtns.forEach(function (b) {
+      b.classList.toggle('active', b.getAttribute('data-thr') === thresholdMode);
+    });
+    updateKPIs();
+    updateConclusion();
+    updateChartFoots();
+    renderAll();
   }
 
   function renderAll() {
@@ -872,6 +1454,10 @@ const DASH = __DATA__;
     infoEl.textContent = count ? ('显示 ' + count + ' / ' + N + ' 个交易日') : '当前区间无交易日';
     summaryEl.textContent = '历史数据（当前区间，最新在前，共 ' + count + ' 行）';
     cards.forEach(function (card, ix) { renderChart(card, ix); });
+    renderCompare();
+    updateKPIs();
+    updateConclusion();
+    updateChartFoots();
     if (detailsEl && detailsEl.open) renderTable();
   }
 
@@ -931,6 +1517,42 @@ const DASH = __DATA__;
     }, { passive: false });
   });
 
+  modeBtns.forEach(function (b) {
+    b.addEventListener('click', function () {
+      setThresholdMode(b.getAttribute('data-thr'));
+    });
+  });
+
+  cmpTabs.forEach(function (b) {
+    b.addEventListener('click', function () {
+      cmpMetric = parseInt(b.getAttribute('data-cmp'), 10) || 0;
+      cmpTabs.forEach(function (x) { x.classList.toggle('active', x === b); });
+      if (cmpLegendName && metrics[cmpMetric]) cmpLegendName.textContent = metrics[cmpMetric].name;
+      renderCompare();
+    });
+  });
+
+  if (comparePlot) {
+    comparePlot.addEventListener('pointermove', function (e) {
+      var st = comparePlot._state;
+      if (!st) return;
+      var r = st.svg.getBoundingClientRect();
+      var xx = (e.clientX - r.left) / r.width * CW2;
+      showCompare(comparePlot, nearestIndex(st.px, xx));
+    });
+    comparePlot.addEventListener('pointerleave', function () { hideCompare(comparePlot); });
+    comparePlot.addEventListener('keydown', function (e) {
+      var st = comparePlot._state;
+      if (!st) return;
+      if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+        e.preventDefault();
+        var j = st.active < 0 ? st.vals.length - 1 : st.active + (e.key === 'ArrowRight' ? 1 : -1);
+        j = Math.max(0, Math.min(st.vals.length - 1, j));
+        showCompare(comparePlot, j);
+      }
+    });
+  }
+
   presetBtns.forEach(function (b) {
     b.addEventListener('click', function () {
       var days = parseInt(b.getAttribute('data-days'), 10) || 0;
@@ -976,8 +1598,8 @@ const DASH = __DATA__;
 """
 
 
-def render_dashboard(rows, pwa=False):
-    rows = sorted(rows, key=lambda x: x[0])
+def render_dashboard(rows, pwa=False, verbose=False):
+    rows = sanitize_rows(rows, verbose=verbose)
     n = len(rows)
     generated = datetime.now().strftime("%Y-%m-%d %H:%M")
     latest = rows[-1][0] if rows else None
@@ -1011,7 +1633,7 @@ def render_dashboard(rows, pwa=False):
         parts.append('<div class="empty">暂无数据。把中证下载的 xlsx 放进下载文件夹，运行 <strong>导入数据.bat</strong> 后刷新本页。</div>')
         parts.append("""
 <footer class="foot">
-  <span>数据来源：中证数据 csdata.cn（T+1 披露）。</span>
+  <span>数据来源：中证数据 csdata.cn（T+1 披露）· 指数：东方财富公开行情。</span>
   <span>本页仅作数据整理与规则化观察，不构成投资建议。</span>
 </footer>
 </main>
@@ -1024,34 +1646,49 @@ def render_dashboard(rows, pwa=False):
         return "".join(parts)
 
     # derived series
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    idx_map = load_indices(os.path.join(base_dir, INDEX_FILE))
+    idx_rows = [idx_map.get(r[0], [None, None]) for r in rows]
     series = []
     for m in METRICS:
         disp = [display_value(m, r[1][m["col"]]) for r in rows]
         stats = [status_of(m, disp, i)[1] for i in range(n)]
         tones = [status_of(m, disp, i)[0] for i in range(n)]
-        series.append(dict(metric=m, disp=disp, stats=stats, tones=tones))
+        dyn = build_dynamic(m, disp)
+        series.append(dict(metric=m, disp=disp, stats=stats, tones=tones,
+                           dyn=dyn, dyn_note=dyn_note(m, dyn)))
 
-    concl = conclusion(rows)
+    def latest_status(s):
+        if DEFAULT_THRESHOLD_MODE == "dynamic":
+            return s["dyn"]["tones"][-1], s["dyn"]["statuses"][-1]
+        return s["tones"][-1], s["stats"][-1]
+
+    if n < 2:
+        concl = dict(tone="neutral", title="数据不足",
+                     text="至少需要 2 个交易日才能判断方向，请继续导入。")
+    else:
+        concl = conclusion_from_tones([latest_status(s)[0] for s in series])
+    corr = correlation_table(series, idx_rows)
 
     # conclusion
     parts.append(f"""
-<section class="conclusion tone-{concl["tone"]}">
+<section class="conclusion tone-{concl["tone"]}" id="conclusionBox">
   <span class="dot big" aria-hidden="true"></span>
   <div>
     <p class="concl-label">综合结论</p>
-    <p class="concl-title">{concl["title"]}</p>
-    <p class="concl-text">{concl["text"]}</p>
+    <p class="concl-title" id="conclTitle">{concl["title"]}</p>
+    <p class="concl-text" id="conclText">{concl["text"]}</p>
   </div>
 </section>
 """)
 
     # KPI cards
     cards = ['<section class="kpis" aria-label="四项核心指标">']
-    for s in series:
+    for i, s in enumerate(series):
         m = s["metric"]
         cur = s["disp"][-1]
         prev = s["disp"][-2] if n >= 2 else None
-        tone, label = s["tones"][-1], s["stats"][-1]
+        tone, label = latest_status(s)
         if prev is None or cur is None:
             delta = "较前日 —"
             delta_cls = ""
@@ -1070,28 +1707,31 @@ def render_dashboard(rows, pwa=False):
         sub = f'<p class="kpi-sub">{m["sub"]}</p>' if m.get("sub") else '<p class="kpi-sub"></p>'
         meter = meter_html(m, s["disp"], n - 1)
         cards.append(f"""
-<article class="kpi">
+<article class="kpi" data-i="{i}">
   <div class="kpi-head">
     <div class="kpi-title">
       <span class="no">{m["no"]}</span><h2>{m["name"]}</h2>
       {sub}
     </div>
-    <span class="chip tone-{tone}"><i class="dot"></i>{label}</span>
+    <span class="chip tone-{tone}" id="kpiChip-{i}"><i class="dot"></i>{label}</span>
   </div>
   <p class="kpi-value">{fmt_kpi(m, cur)}{unit}</p>
   <p class="kpi-delta {delta_cls}">{delta}</p>
   {meter}
+  <p class="kpi-dyn">{s["dyn_note"]}</p>
 </article>""")
     cards.append("</section>")
     parts.append("".join(cards))
 
     # charts + date range filter
+    dyn_active = " active" if DEFAULT_THRESHOLD_MODE == "dynamic" else ""
+    fixed_active = "" if DEFAULT_THRESHOLD_MODE == "dynamic" else " active"
     parts.append(f"""
 <div class="section-head">
-  <h2>四指标趋势</h2>
+  <h2>四指标趋势 · 动态阈值</h2>
   <p id="rangeInfo">全部 {n} 个交易日</p>
 </div>
-<div class="filters" aria-label="日期区间">
+<div class="filters" aria-label="日期区间与阈值模式">
   <div class="presets">
     <button type="button" class="preset active" data-days="0">全部</button>
     <button type="button" class="preset" data-days="365">近1年</button>
@@ -1099,10 +1739,14 @@ def render_dashboard(rows, pwa=False):
     <button type="button" class="preset" data-days="92">近3月</button>
     <button type="button" class="preset" data-days="31">近1月</button>
   </div>
+  <div class="mode-toggle" role="group" aria-label="阈值模式">
+    <button type="button" class="mode-btn{dyn_active}" data-thr="dynamic" title="近 3 年滚动 20/80 分位">动态阈值</button>
+    <button type="button" class="mode-btn{fixed_active}" data-thr="fixed" title="2.2/2.5/2.9 等固定阈值">固定阈值</button>
+  </div>
   <label class="date-field">从 <input type="date" id="fromDate"></label>
   <label class="date-field">到 <input type="date" id="toDate"></label>
   <button type="button" class="ghost" id="resetRange">重置</button>
-  <span class="filter-hint">滚轮缩放 · 区间同时作用于四张图和下方表格</span>
+  <span class="filter-hint">滚轮缩放 · 区间同时作用于四张图、指数对比和下方表格</span>
 </div>
 <section class="charts" aria-label="四指标趋势图">""")
 
@@ -1122,9 +1766,63 @@ def render_dashboard(rows, pwa=False):
     <svg class="chart-svg" viewBox="0 0 600 250" role="img" tabindex="0"></svg>
     <div class="tooltip" role="tooltip"></div>
   </div>
-  <p class="chart-foot">{thr}{m["rule"]}</p>
+  <p class="chart-foot" id="chartFoot-{idx}">{thr}{m["rule"]}</p>
 </article>""")
     parts.append("</section>")
+
+    # 指数对比 + 动态阈值相关性
+    cmp_tabs = "".join(
+        f'<button type="button" class="cmp-tab{" active" if i == 1 else ""}" '
+        f'data-cmp="{i}">{m["name"]}</button>'
+        for i, m in enumerate(METRICS))
+    corr_rows = []
+    for c, s in zip(corr, series):
+        pct = None
+        for v in reversed(s["dyn"]["pct"]):
+            if v is not None:
+                pct = v
+                break
+        tone, label = dyn_status(s["metric"], pct)
+        hs = "—" if c["hs300"] is None else f'{c["hs300"]:+.2f}'
+        sz = "—" if c["sz50"] is None else f'{c["sz50"]:+.2f}'
+        pct_txt = "—" if pct is None else f"{pct:.0f}%"
+        corr_rows.append(
+            f'<tr><td>{c["name"]}</td><td>{hs}</td><td>{sz}</td>'
+            f'<td>{pct_txt}</td><td><span class="chip tone-{tone}">'
+            f'<i class="dot"></i>{label}</span></td></tr>')
+    parts.append(f"""
+<div class="section-head">
+  <h2>指数对比 · 沪深300 / 上证50</h2>
+  <p>上下分屏、同一时间轴，避免双轴误读</p>
+</div>
+<section class="compare-card" aria-label="指标与指数对比">
+  <div class="compare-head">
+    <div class="cmp-tabs" role="group" aria-label="选择对比指标">{cmp_tabs}</div>
+    <div class="legend" aria-label="图例">
+      <span><i class="lg lg-ind"></i><span id="cmpLegendName">杠杆水位</span></span>
+      <span><i class="lg lg-hs300"></i>沪深300</span>
+      <span><i class="lg lg-sz50"></i>上证50</span>
+    </div>
+  </div>
+  <div class="compare-plot">
+    <svg class="compare-svg" viewBox="0 0 720 430" role="img" tabindex="0" aria-label="所选指标与沪深300、上证50走势对比"></svg>
+    <div class="tooltip" role="tooltip"></div>
+  </div>
+  <p class="chart-foot" id="cmpFoot">上：所选指标；下：指数收盘点位。两段各自使用左轴，区间与上方筛选同步。</p>
+</section>
+<div class="table-card corr-card">
+  <div class="table-scroll">
+    <table>
+      <thead><tr>
+        <th>指标</th><th>与沪深300（5日变化）</th><th>与上证50（5日变化）</th>
+        <th>近3年分位</th><th>动态状态</th>
+      </tr></thead>
+      <tbody>{''.join(corr_rows)}</tbody>
+    </table>
+  </div>
+  <p class="table-note">相关性基于 5 个交易日变化：融资余额用涨跌幅，杠杆水位/交易热度/安全垫用百分点变化，指数用涨跌幅；全样本计算。融资余额的分位/动态状态基于日变化，其余基于指标值。正相关＝同向，负相关＝反向。</p>
+</div>
+""")
 
     # aux
     last_vals = rows[-1][1]
@@ -1152,7 +1850,7 @@ def render_dashboard(rows, pwa=False):
       <thead><tr>
         <th>日期</th><th>融资余额(亿)</th><th>日变化(亿)</th><th>两融余额(亿)</th>
         <th>两融余额/流通市值</th><th>两融交易额(亿)</th><th>两融交易额占比</th>
-        <th>平均维保比例</th>
+        <th>平均维保比例</th><th>沪深300</th><th>上证50</th>
       </tr></thead>
       <tbody id="historyBody"></tbody>
     </table>
@@ -1163,7 +1861,7 @@ def render_dashboard(rows, pwa=False):
 
     parts.append(f"""
 <footer class="foot">
-  <span>数据来源：中证数据 csdata.cn（T+1 披露）· 生成于 {generated}</span>
+  <span>数据来源：中证数据 csdata.cn（T+1 披露）· 指数：东方财富公开行情 · 生成于 {generated}</span>
   <span>本页仅作数据整理与规则化观察，不构成投资建议。</span>
 </footer>
 </main>
@@ -1171,13 +1869,21 @@ def render_dashboard(rows, pwa=False):
 
     data = dict(
         generated=generated,
+        defaultMode=DEFAULT_THRESHOLD_MODE,
         dates=[r[0].isoformat() for r in rows],
         metrics=[dict(
-            name=s["metric"]["name"], unit=s["metric"]["unit"],
-            kind=s["metric"]["kind"],
+            name=s["metric"]["name"], sub=s["metric"].get("sub", ""),
+            unit=s["metric"]["unit"], kind=s["metric"]["kind"],
+            rule=s["metric"]["rule"],
             thresholds=[[t, lab] for t, lab in s["metric"]["thresholds"]],
-            values=s["disp"], statuses=s["stats"],
+            values=s["disp"], statuses=s["stats"], tones=s["tones"],
+            dyn=s["dyn"], dynNote=s["dyn_note"],
         ) for s in series],
+        indices=dict(
+            hs300=[x[0] for x in idx_rows],
+            sz50=[x[1] for x in idx_rows],
+            names=["沪深300", "上证50"],
+        ),
         table=dict(
             fin=[r[1][0] for r in rows],
             two=[r[1][2] for r in rows],
@@ -1185,6 +1891,8 @@ def render_dashboard(rows, pwa=False):
             trade=[r[1][6] for r in rows],
             heat=[None if r[1][7] is None else r[1][7] * 100 for r in rows],
             safe=[None if r[1][17] is None else r[1][17] * 100 for r in rows],
+            hs300=[x[0] for x in idx_rows],
+            sz50=[x[1] for x in idx_rows],
         ),
     )
     script = SCRIPT.replace("__DATA__", json.dumps(data, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/"))
@@ -1195,8 +1903,8 @@ def render_dashboard(rows, pwa=False):
     return "".join(parts)
 
 
-def write_dashboard(rows, out_path, pwa=False):
-    text = render_dashboard(rows, pwa=pwa)
+def write_dashboard(rows, out_path, pwa=False, verbose=False):
+    text = render_dashboard(rows, pwa=pwa, verbose=verbose)
     folder = os.path.dirname(os.path.abspath(out_path))
     if folder:
         os.makedirs(folder, exist_ok=True)
@@ -1212,8 +1920,8 @@ def main():
     tpl = sys.argv[1] if len(sys.argv) > 1 else os.path.join(base, "template.xlsx")
     out = sys.argv[2] if len(sys.argv) > 2 else os.path.join(base, DASHBOARD_NAME)
     rows = load_rows(tpl)
-    write_dashboard(rows, out)
-    print("看板已生成：%s（%d 个交易日）" % (out, len(rows)))
+    write_dashboard(rows, out, verbose=True)
+    print("看板已生成：%s（%d 个交易日）" % (out, len(sanitize_rows(rows))))
     # 同时更新 GitHub Pages 站点（docs/index.html 带 PWA 头，可直接安装到手机桌面）
     docs_dir = os.path.join(base, "docs")
     if len(sys.argv) <= 2 and os.path.isdir(docs_dir):
