@@ -1,11 +1,11 @@
 {
-  "generated": "2026-12-02 17:33:26",
+  "generated": "2026-12-03 17:37:50",
   "source": "https://www.csdata.cn/cmsmc/cgfb/rzrqsj/rzrqscmrsjtj/",
   "total_pages": 44,
   "total_items": 432,
-  "unique_dates": 428,
-  "data_dates": 432,
-  "present": 429,
+  "unique_dates": 431,
+  "data_dates": 433,
+  "present": 432,
   "results": [
     {
       "page": 44,
@@ -107,7 +107,7 @@
       "saved": "融资融券市场每日数据统计_2025-03-10.xlsx"
     },
     {
-      "page": 42,
+      "page": 43,
       "date": "2025-03-11",
       "url": "https://www.csdata.cn/cmsmc/articleFileDir/2025-03/11/25b63fbdc09643ac8918afbd4d52ba7b.xlsx",
       "download_name": "0106-融资融券市场每日数据统计_20250311.xlsx",
@@ -197,7 +197,7 @@
       "saved": "融资融券市场每日数据统计_2025-03-24.xlsx"
     },
     {
-      "page": 41,
+      "page": 42,
       "date": "2025-03-25",
       "url": "https://www.csdata.cn/cmsmc/articleFileDir/2025-03/25/102f0ebe66b0496a8cff066cf97cd438.xlsx",
       "download_name": "0106-融资融券市场每日数据统计_20250325.xlsx",
@@ -287,7 +287,7 @@
       "saved": "融资融券市场每日数据统计_2025-04-08.xlsx"
     },
     {
-      "page": 40,
+      "page": 41,
       "date": "2025-04-09",
       "url": "https://www.csdata.cn/cmsmc/articleFileDir/2025-04/10/009e4204a46b462cb6fdc2cbc4324820.xlsx",
       "download_name": "2025041015063688006.xlsx",
@@ -377,7 +377,7 @@
       "saved": "融资融券市场每日数据统计_2025-04-22.xlsx"
     },
     {
-      "page": 39,
+      "page": 40,
       "date": "2025-04-23",
       "url": "https://www.csdata.cn/cmsmc/articleFileDir/2025-04/23/b2fe4ee4a55b4af18317ba3faeebbcf3.xlsx",
       "download_name": "2025042408000005975.xlsx",
@@ -467,7 +467,7 @@
       "saved": "融资融券市场每日数据统计_2025-05-09.xlsx"
     },
     {
-      "page": 38,
+      "page": 39,
       "date": "2025-05-12",
       "url": "https://www.csdata.cn/cmsmc/articleFileDir/2025-05/12/15f5d4ea21884571aedadfa6cf00c095.xlsx",
       "download_name": "2025051308000004521.xlsx",
@@ -555,6 +555,15 @@
       "title": "融资融券市场每日数据统计20250523",
       "status": "exists",
       "saved": "融资融券市场每日数据统计_2025-05-23.xlsx"
+    },
+    {
+      "page": 38,
+      "date": "2025-05-26",
+      "url": "https://www.csdata.cn/cmsmc/articleFileDir/2025-05/27/0465d044dcbc49ab979d829bb990fdba.xlsx",
+      "download_name": "2025052712540348213.xlsx",
+      "title": "融资融券市场每日数据统计20250526",
+      "status": "exists",
+      "saved": "融资融券市场每日数据统计_2025-05-26.xlsx"
     },
     {
       "page": 37,
@@ -998,7 +1007,7 @@
       "saved": "融资融券市场每日数据统计_2025-08-04.xlsx"
     },
     {
-      "page": 32,
+      "page": 33,
       "date": "2025-08-05",
       "url": "https://www.csdata.cn/cmsmc/articleFileDir/2025-08/05/4b3bcbc2a56149f697ae4094a863dfa4.xlsx",
       "download_name": "2025080608000002711.xlsx",
@@ -1086,6 +1095,15 @@
       "title": "融资融券市场每日数据统计20250818",
       "status": "exists",
       "saved": "融资融券市场每日数据统计_2025-08-18.xlsx"
+    },
+    {
+      "page": 32,
+      "date": "2025-08-19",
+      "url": "https://www.csdata.cn/cmsmc/articleFileDir/2025-08/19/246dd4ebd1f745a2b6522d800a32724d.xlsx",
+      "download_name": "2025082014555384511.xlsx",
+      "title": "融资融券市场每日数据统计20250819",
+      "status": "exists",
+      "saved": "融资融券市场每日数据统计_2025-08-19.xlsx"
     },
     {
       "page": 31,
@@ -3693,7 +3711,7 @@
       "saved": "融资融券市场每日数据统计_2026-11-02.xlsx"
     },
     {
-      "page": 2,
+      "page": 3,
       "date": "2026-11-03",
       "url": "https://www.csdata.cn/cmsmc/articleFileDir/2026-11/03/3d39cf009b674503b7f47f467e2b3d7d.xlsx",
       "download_name": "2026110408000006269.xlsx",
@@ -3783,13 +3801,13 @@
       "saved": "2026111709323482895.xlsx"
     },
     {
-      "page": 1,
-      "date": "2026-11-18",
-      "url": "https://www.csdata.cn/cmsmc/articleFileDir/2026-11/18/622e32225d984679af88a30d420608cc.xlsx",
-      "download_name": "2026111909140776815.xlsx",
-      "title": "融资融券市场每日数据统计20261118",
+      "page": 2,
+      "date": "2026-11-17",
+      "url": "https://www.csdata.cn/cmsmc/articleFileDir/2026-11/18/19834977053948b9b086d40eb724e6c0.xlsx",
+      "download_name": "融资融券市场每日数据统计20261117.xlsx",
+      "title": "融资融券市场每日数据统计20261117",
       "status": "exists",
-      "saved": "2026111909140776815.xlsx"
+      "saved": "融资融券市场每日数据统计20261117.xlsx"
     },
     {
       "page": 1,
@@ -3871,6 +3889,17 @@
       "title": "融资融券市场每日数据统计20261201",
       "status": "exists",
       "saved": "融资融券市场每日数据统计_2026-12-01.xlsx"
+    },
+    {
+      "page": 1,
+      "date": "2026-12-02",
+      "url": "https://www.csdata.cn/cmsmc/articleFileDir/2026-12/03/347b977c11d64d4bb2c16e46c46a27e9.xlsx",
+      "download_name": "融资融券市场每日数据统计20261202.xlsx",
+      "title": "融资融券市场每日数据统计20261202",
+      "status": "downloaded",
+      "saved": "融资融券市场每日数据统计_2026-12-02.xlsx",
+      "note": "",
+      "c2": "2026-12-02"
     }
   ],
   "duplicates": [
